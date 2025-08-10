@@ -1,0 +1,4 @@
+*.iml
+**/*.png
+.idea
+.venv
