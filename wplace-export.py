@@ -5,11 +5,13 @@ import os
 import re
 from datetime import datetime
 
+import aiohttp
 from PIL import Image
-from playwright.async_api import async_playwright
-from playwright_stealth import Stealth
+from tqdm import tqdm
 
-BASE_URL="https://backend.wplace.live"
+MAX_CONCURRENT_REQUESTS = 5
+RATE_LIMIT_SLEEP_TIME = 5
+TILE_URL = lambda x, y: "https://backend.wplace.live/files/s0/tiles/" + str(x) + "/" + str(y) + ".png"
 TILE_W, TILE_H = 1000, 1000
 
 parser = argparse.ArgumentParser(
@@ -27,9 +29,6 @@ parser.add_argument('-s', '--save-chunks',
 parser.add_argument('-w', '--watch',
                     metavar="SECONDS",
                     help="Exports the area every X seconds")
-parser.add_argument('-t', '--throttle',
-                    metavar="SECONDS",
-                    help="Wait X seconds between each request")
 parser.add_argument('-f', '--fill',
                     metavar="COLOR (#RRGGBBAA)",
                     help="Specify color to use as background (Defaults to transparent)")
@@ -88,13 +87,6 @@ def parse_color(val):
 
     return r, g, b, a
 
-def parse_throttle(val):
-    try:
-        return int(val)
-    except ValueError:
-        print("Invalid throttle value (Use -h for help)")
-        exit(1)
-
 def parse_watch(val):
     try:
         return int(val)
@@ -102,57 +94,82 @@ def parse_watch(val):
         print("Invalid watch value (Use -h for help)")
         exit(1)
 
+async def get_chunk(x, y, session, sem, fill, bar):
+    time = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+
+    retry = True
+
+    async with sem:
+        while retry:
+            async with session.get(TILE_URL(x, y)) as response:
+                if response.status == 404:
+                    chunk_image = Image.new("RGBA", (TILE_W, TILE_H), fill)
+                    retry = False
+                elif response.status == 429:
+                    tqdm.write(f"({x}, {y}) Rate limited. Waiting {RATE_LIMIT_SLEEP_TIME} seconds")
+                    await asyncio.sleep(RATE_LIMIT_SLEEP_TIME)
+                else:
+                    image_data = await response.content.read()
+
+                    img_rgba = Image.open(io.BytesIO(image_data)).convert("RGBA")
+
+                    chunk_image = Image.new("RGBA", img_rgba.size, fill)
+                    chunk_image.paste(img_rgba, mask=img_rgba.getchannel("A"))
+                    retry = False
+
+            if retry:
+                continue
+
+            if args.save_chunks is True:
+                chunk_image.save(f"chunks/{x}_{y}_{time}.png")
+
+            await asyncio.sleep(1)
+            bar.update(1)
+            return chunk_image
+
 async def main():
+    sem = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
     tiles = {}
+    tasks = {}
     fill = parse_color(args.fill) if args.fill is not None else (0,0,0,0)
-    throttle = parse_throttle(args.throttle) if args.throttle is not None else 0
     watch = parse_watch(args.watch) if args.watch is not None else 0
 
     start_x, end_x, start_y, end_y = parse_chunk_coordinates()
 
     create_directories()
 
-    async with Stealth().use_async(async_playwright()) as p:
-        browser = await p.chromium.launch(headless=True)
-        page = await browser.new_page()
+    total_chunks = (
+            (max(start_x, end_x) - min(start_x, end_x) + 1) *
+            (max(start_y, end_y) - min(start_y, end_y) + 1)
+    )
 
-        while True:
-            print("Obtaining chunks... ")
-            time = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+    bar = tqdm(total=total_chunks)
+    bar.set_description("Obtaining chunks")
 
-            for x in range(min(start_x, end_x), max(start_x, end_x) + 1):
-                for y in range(min(start_y, end_y), max(start_y, end_y) + 1):
-                    print(f"{x} {y}")
+    while True:
+        async with aiohttp.ClientSession() as session:
+            async with asyncio.TaskGroup() as group:
+                for x in range(min(start_x, end_x), max(start_x, end_x) + 1):
+                    for y in range(min(start_y, end_y), max(start_y, end_y) + 1):
+                        tasks[(x, y)] = group.create_task(get_chunk(x, y, session, sem, fill, bar))
 
-                    response = await page.goto(f"{BASE_URL}/files/s0/tiles/{x}/{y}.png")
+        bar.close()
+        print("Done")
+        print("Creating final image... ", end="")
 
-                    if response.status == 404:
-                        chunk_image = Image.new("RGBA", (TILE_W, TILE_H), fill)
-                    else:
-                        image_data = await response.body()
+        results = {coords: task.result() for coords, task in tasks.items()}
+        for coords, value in results.items():
+            tiles[coords] = value
 
-                        img_rgba = Image.open(io.BytesIO(image_data)).convert("RGBA")
+        create_and_save_final_image(tiles, fill)
+        print("Done")
 
-                        chunk_image = Image.new("RGBA", img_rgba.size, fill)
-                        chunk_image.paste(img_rgba, mask=img_rgba.getchannel("A"))
+        if watch == 0:
+            break
+        else:
+            print(f"Waiting {watch} seconds")
+            await asyncio.sleep(watch)
 
-                    if args.save_chunks is True:
-                        chunk_image.save(f"chunks/{x}_{y}_{time}.png")
-
-                    tiles[(x, y)] = chunk_image
-
-                    await asyncio.sleep(throttle)
-
-            print("Done")
-            print("Creating final image... ", end="")
-            create_and_save_final_image(tiles, fill)
-            print("Done")
-
-            if watch == 0:
-                break
-            else:
-                print(f"Waiting {watch} seconds")
-                await asyncio.sleep(watch)
 
 try:
     asyncio.run(main())
