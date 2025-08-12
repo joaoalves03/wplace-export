@@ -11,7 +11,6 @@ Currently missing real map as a background.
 git clone https://github.com/joaoalves03/wplace-export
 cd wplace-export
 pip install -r requirements.txt
-playwright install chromium
 ```
 
 ## Usage
@@ -29,8 +28,6 @@ options:
   -s, --save-chunks     Also save an image of each chunk
   -w SECONDS, --watch SECONDS
                         Exports the area every X seconds
-  -t SECONDS, --throttle SECONDS
-                        Wait X seconds between each request
   -f COLOR (#RRGGBBAA), --fill COLOR (#RRGGBBAA)
                         Specify color to use as background (Defaults to transparent)
 ```
