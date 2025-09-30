@@ -155,7 +155,7 @@ async def main():
 
         bar.close()
         print("Done")
-        print("Creating final image... ", end="")
+        print("Creating final image... ", end="", flush=True)
 
         results = {coords: task.result() for coords, task in tasks.items()}
         for coords, value in results.items():
